@@ -25,6 +25,12 @@ class Speaker(context: Context) : TextToSpeech.OnInitListener {
     private var doneCallback: (() -> Unit)? = null
     private var progressCallback: ((Int) -> Unit)? = null
     private var progressSeen = false
+    private var started = false
+    private var startGuard: Runnable? = null
+
+    private companion object {
+        const val START_TIMEOUT_MS = 8_000L // the slowest normal start seen in your logs was about 3.5 s
+    }
 
     override fun onInit(status: Int) {
         if (status != TextToSpeech.SUCCESS) {
@@ -54,6 +60,8 @@ class Speaker(context: Context) : TextToSpeech.OnInitListener {
                 Log.i("DriveBuddy", "TTS onStart: id=$utteranceId")
                 main.post {
                     if (utteranceId == currentId) {
+                        started = true
+                        cancelStartGuard()
                         startCallback?.invoke()
                     }
                 }
@@ -127,19 +135,61 @@ class Speaker(context: Context) : TextToSpeech.OnInitListener {
         doneCallback = onDone
         progressCallback = onProgress
         progressSeen = false
+        started = false
+        cancelStartGuard()
         val result = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
         Log.i("DriveBuddy", "TTS speak result=$result, id=$id")
         if (result == TextToSpeech.ERROR) {
+            if (canRebuild) {
+                rebuildEngine(
+                    retry = {
+                        attempt(
+                            text,
+                            onStart,
+                            onDone,
+                            onProgress,
+                            quiet,
+                            canRebuild = false
+                        )
+                    },
+                    giveUp = { finish() },
+                )
+            } else {
+                Log.e(
+                    "DriveBuddy",
+                    "TTS speak() rejected utterance again after restarting the engine"
+                )
+                finish()
+            }
+        } else {
+            armStartGuard(id, text, onStart, onDone, onProgress, quiet, canRebuild)
+        }
+    }
+
+    /** If the engine accepts the text but never begins speaking, reconnect once; if that also fails, move on. */
+    private fun armStartGuard(
+        id: String, text: String, onStart: () -> Unit, onDone: () -> Unit,
+        onProgress: ((Int) -> Unit)?, quiet: Boolean, canRebuild: Boolean,
+    ) {
+        val guard = Runnable {
+            if (currentId != id || started) return@Runnable
+            Log.w("DriveBuddy", "TTS: no audio started within $START_TIMEOUT_MS ms, id=$id")
             if (canRebuild) {
                 rebuildEngine(
                     retry = { attempt(text, onStart, onDone, onProgress, quiet, canRebuild = false) },
                     giveUp = { finish() },
                 )
             } else {
-                Log.e("DriveBuddy", "TTS speak() rejected utterance again after restarting the engine")
                 finish()
             }
         }
+        startGuard = guard
+        main.postDelayed(guard, START_TIMEOUT_MS)
+    }
+
+    private fun cancelStartGuard() {
+        startGuard?.let { main.removeCallbacks(it) }
+        startGuard = null
     }
 
     /** The engine connection went stale: reconnect, then run [retry]. If it won't start, run [giveUp]. */
@@ -153,6 +203,7 @@ class Speaker(context: Context) : TextToSpeech.OnInitListener {
     }
 
     private fun finish() {
+        cancelStartGuard()
         if (progressCallback != null && !progressSeen) {
             Log.w("DriveBuddy", "TTS: this engine sent no progress callbacks, the card cannot follow the voice")
         }
@@ -173,6 +224,7 @@ class Speaker(context: Context) : TextToSpeech.OnInitListener {
     }
 
     fun shutdown() {
+        cancelStartGuard()
         tts.stop()
         tts.shutdown()
         ready = false

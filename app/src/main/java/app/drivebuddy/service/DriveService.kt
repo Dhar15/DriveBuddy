@@ -587,6 +587,7 @@ class DriveService : Service() {
         onProgress: ((Int) -> Unit)? = null,
         afterSpeaking: (() -> Unit)? = null,
     ) {
+        main.removeCallbacks(watchdog) // we're already replying; the timeout must not fire a second reply over it
         speaking = true
         interrupted = false
         publish("Speaking...", DriveState.SPEAKING)
