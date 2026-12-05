@@ -233,8 +233,8 @@ class LogActivity : Activity() {
     }
 
     private fun refreshRangeLabels() {
-        fromView.text = "From  " + (fromMs?.let { rangeFormat.format(Date(it)) } ?: "–")
-        toView.text = "To  " + (toMs?.let { rangeFormat.format(Date(it)) } ?: "–")
+        fromView.text = "From  " + (fromMs?.let { rangeFormat.format(Date(it)) } ?: "")
+        toView.text = "To  " + (toMs?.let { rangeFormat.format(Date(it)) } ?: "")
         clearView.visibility = if (fromMs != null || toMs != null) View.VISIBLE else View.GONE
     }
 
