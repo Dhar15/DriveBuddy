@@ -114,6 +114,7 @@ class WakeWord(
             var best = 0f         // highest score since the last heartbeat
             var hits = 0          // frames in a row at or above THRESHOLD
             val recentPeaks = IntArray(LOUD_WINDOW)
+            val recentScores = FloatArray(LOUD_WINDOW)
             var ringPos = 0
 
             while (running) {
@@ -139,6 +140,7 @@ class WakeWord(
                 }
 
                 val score = oww.score(chunk)
+                recentScores[(ringPos + LOUD_WINDOW - 1) % LOUD_WINDOW] = score // ringPos has already moved on
                 best = maxOf(best, score)
                 if (score >= LOG_FROM) Log.d(tag, "wake score %.2f".format(score))
                 if (++steps % 62 == 0) { // about every 5 s
@@ -151,10 +153,12 @@ class WakeWord(
                     if (hits >= PATIENCE || score >= STRONG) {
                         val loudness = recentPeaks.max()
                         if (loudness >= MIN_LOUDNESS) {
+                            reportLeadUp(recentScores, recentPeaks, ringPos)
                             Log.i(tag, "wake word detected, score ${"%.2f".format(score)} after $hits frames, loudness $loudness")
                             detected = true
                             break
                         }
+                        reportLeadUp(recentScores, recentPeaks, ringPos)
                         Log.i(tag, "wake word ignored: too quiet (loudness $loudness, score ${"%.2f".format(score)})")
                         hits = 0
                     }
@@ -180,5 +184,11 @@ class WakeWord(
             embeddingModel = asset("embedding_model.onnx"),
             wakeModel = asset("hi_oreo.onnx"),
         )
+    }
+
+    /** The last second before a trigger, oldest first: the score of each 80 ms frame, and its loudness in hundreds. */
+    private fun reportLeadUp(scores: FloatArray, peaks: IntArray, next: Int) {
+        val order = (0 until LOUD_WINDOW).map { (next + it) % LOUD_WINDOW }
+        Log.i(tag, "wake lead-up: scores=${order.map { "%.2f".format(scores[it]) }} loudness=${order.map { peaks[it] / 100 }}")
     }
 }

@@ -12,6 +12,7 @@ sealed class PlayIntent {
         private val kind = "(?:song|songs|track|tracks|music)"
         private val some = "(?:(?:any|a|some|one|a random|some random|any random|random) )?"
         private val fromPrefix = "(?:$some$kind from )?"
+        private val mine = "(?:(?:my|the) )?"
 
         private val anyPlaylistRule = Regex(
             "^$fromPrefix(?:any |one |a random )?(?:of )?my playlists?$|^(?:any|a|one|some|a random|random) playlist$"
@@ -19,8 +20,9 @@ sealed class PlayIntent {
         private val namedPrefixRule = Regex("^${fromPrefix}(?:my )?playlist (?:called |named )?(.+)$")
         private val namedSuffixRule = Regex("^$fromPrefix(?:my |the )?(.+?) playlist$")
         private val anyRule = Regex(
-            "^(?:$some$kind|something|anything|random|shuffle|shuffle (?:my )?(?:songs|music|liked songs)|" +
-                    "(?:my )?liked songs|(?:my )?favou?rites)$"
+            "^(?:$some$kind|something|anything|random|shuffle|" +
+                    "shuffle $mine(?:songs|music|(?:liked|like|saved|favou?rite) songs)|" +
+                    "$mine(?:likes|favou?rites)|$mine(?:liked|like|saved|favou?rite) $kind)$"
         )
         private val artistRule = Regex("^(?:$some$kind|something|anything) (?:by|from|of) (.+)$")
 
