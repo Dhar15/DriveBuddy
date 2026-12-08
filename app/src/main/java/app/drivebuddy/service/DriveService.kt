@@ -61,6 +61,8 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.format.TextStyle
 import java.util.Locale
+import app.drivebuddy.features.recording.RecordingHandler
+import app.drivebuddy.features.recording.VoiceRecorder
 
 /**
  * Milestone 1 service: keeps the microphone foreground service alive for a drive and runs one
@@ -159,6 +161,9 @@ class DriveService : Service() {
     private val navigation: NavigationHandler by lazy { NavigationHandler(conversation, actions) }
     private val learning: LearningHandler by lazy { LearningHandler(conversation) }
     private val ride: RideHandler by lazy { RideHandler(conversation) }
+
+    private val voiceRecorder by lazy { VoiceRecorder(this) }
+    private val recording by lazy { RecordingHandler(conversation, voiceRecorder) }
 
     private val commute: CommuteHandler by lazy { CommuteHandler(conversation, ride, weather, news, learning, navigation, music) }
 
@@ -397,6 +402,7 @@ class DriveService : Service() {
             is Command.Note -> reply(PhoneControls.note(this, command.text))
             is Command.Nearby -> nearby.handle(command.what)
             is Command.News -> news.handle(command.world)
+            is Command.Recording -> if (command.on) recording.start() else recording.stop()
             Command.Weather -> weather.handle()
             Command.Time -> { val now = LocalTime.now(); reply(TimeText.time(now.hour, now.minute)) }
             Command.Date -> {
@@ -733,6 +739,7 @@ class DriveService : Service() {
     override fun onDestroy() {
         destroyed = true
         nextStep = null
+        voiceRecorder.release()
         wake.release()
         anchor.hide()
         assistantVolume.restore()

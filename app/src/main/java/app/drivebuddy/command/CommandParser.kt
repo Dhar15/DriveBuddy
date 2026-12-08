@@ -28,6 +28,8 @@ sealed class Command {
     object Date : Command()
     /** "start my ride": presses Start on Quick Ride's ride reminder. */
     object StartRide : Command()
+    /** "start recording" (on = true) or "stop recording" (on = false): a voice recording. */
+    data class Recording(val on: Boolean) : Command()
     /** "find a petrol pump near me", "nearest atm" ... [what] is the thing to search for. */
     data class Nearby(val what: String) : Command()
     data class Call(val name: String) : Command()
@@ -132,6 +134,13 @@ object CommandParser {
     // "start my ride", "begin the quick ride". Must be checked before the generic "start <app>" rule.
     private val startRideRule = Regex("^(?:start|begin) (?:my |the )?(?:quick ?ride|ride)(?: now)?$")
 
+    // "start recording", "record a voice note", "stop recording". Must come before the generic "start <app>" rule.
+    private val startRecordingRule = Regex(
+        "^(?:(?:start|begin) (?:a |the |my )?(?:voice |audio )?recording|" +
+                "record(?: a| my)?(?: voice| audio)?(?: note| memo| message| recording)?)$"
+    )
+    private val stopRecordingRule = Regex("^(?:stop|end|finish|save)(?: the| my)?(?: voice| audio)? recording$")
+
     private val alarmWord = Regex("\\balarms?\\b")
     private val cancelVerb = Regex("^(?:cancel|delete|remove|turn off|switch off|disable|dismiss|clear|stop) (.+)$")
     private val everyAlarm = Regex("\\b(?:all|every|everything)\\b|\\balarms\\b")
@@ -180,6 +189,8 @@ object CommandParser {
         if (stopNavigationRule.matches(core)) return Command.StopNavigation
         if (commuteRule.matches(core)) return Command.Commute
         if (startRideRule.matches(core)) return Command.StartRide
+        if (startRecordingRule.matches(core)) return Command.Recording(on = true)
+        if (stopRecordingRule.matches(core)) return Command.Recording(on = false)
         if (weatherRule.matches(core)) return Command.Weather
         if (timeRule.matches(core)) return Command.Time
         if (dateRule.matches(core)) return Command.Date
