@@ -119,7 +119,7 @@ class LogActivity : Activity() {
             override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
                 if (pos == curDay) return
                 curDay = pos
-                if (pos != 0) clearRange()
+                clearRange()
                 if (pos != 0 && curWin != 0) { curWin = 0; windowSpinner.setSelection(0); query = query.copy(windowMs = null) }
                 reload()
             }
@@ -224,6 +224,7 @@ class LogActivity : Activity() {
     }
 
     private val rangeFormat = SimpleDateFormat("d MMM, HH:mm", Locale.US)
+    private val timeFormat = SimpleDateFormat("HH:mm", Locale.US)
 
     private fun rangeField(label: String, onTap: () -> Unit) = TextView(this).apply {
         tag = label
@@ -236,20 +237,40 @@ class LogActivity : Activity() {
     }
 
     private fun refreshRangeLabels() {
-        fromView.text = "From  " + (fromMs?.let { rangeFormat.format(Date(it)) } ?: "")
-        toView.text = "To  " + (toMs?.let { rangeFormat.format(Date(it)) } ?: "")
+        val fmt = if (selectedDayStartMs() != null) timeFormat else rangeFormat
+        fromView.text = fromMs?.let { "From  ${fmt.format(Date(it))}" } ?: "From"
+        toView.text = toMs?.let { "To  ${fmt.format(Date(it))}" } ?: "To"
         clearView.visibility = if (fromMs != null || toMs != null) View.VISIBLE else View.GONE
     }
 
-    private fun oldestLogMs(): Long? = files.lastOrNull()?.let {
-        try {
-            SimpleDateFormat("yyyy-MM-dd", Locale.US)
-                .parse(it.name.removePrefix("drivebuddy-").removeSuffix(".log"))?.time
-        } catch (e: Exception) { null }
-    }
+    private fun dayStartMs(file: java.io.File): Long? = try {
+        SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            .parse(file.name.removePrefix("drivebuddy-").removeSuffix(".log"))?.time
+    } catch (e: Exception) { null }
+
+    private fun oldestLogMs(): Long? = files.lastOrNull()?.let { dayStartMs(it) }
+
+    /** Midnight at the start of the chosen day, or null when "All days" is selected. */
+    private fun selectedDayStartMs(): Long? = if (curDay > 0) files.getOrNull(curDay - 1)?.let { dayStartMs(it) } else null
 
     /** Date, then time (24-hour). The calendar can't go past today or before the oldest log. */
     private fun pick(isFrom: Boolean) {
+        val dayStart = selectedDayStartMs()
+        if (dayStart != null) { // a day is chosen, so only the time is needed
+            val endOfDay = dayStart + 23 * 3_600_000L + 59 * 60_000L
+            val initial = Calendar.getInstance().apply {
+                timeInMillis = (if (isFrom) fromMs else toMs) ?: if (isFrom) dayStart else endOfDay
+            }
+            TimePickerDialog(this, { _, h, m ->
+                val cal = Calendar.getInstance().apply {
+                    timeInMillis = dayStart
+                    set(Calendar.HOUR_OF_DAY, h); set(Calendar.MINUTE, m); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                }
+                applyPicked(isFrom, cal.timeInMillis)
+            }, initial.get(Calendar.HOUR_OF_DAY), initial.get(Calendar.MINUTE), true).show()
+            return
+        }
+
         val start = Calendar.getInstance().apply { timeInMillis = (if (isFrom) fromMs else toMs) ?: System.currentTimeMillis() }
         val dialog = DatePickerDialog(this, { _, y, m, d ->
             TimePickerDialog(this, { _, h, min ->
@@ -276,7 +297,6 @@ class LogActivity : Activity() {
                 if (check.toClamped) Toast.makeText(this, "\"To\" set to now", Toast.LENGTH_SHORT).show()
                 refreshRangeLabels()
                 // A range replaces the day and window pickers.
-                curDay = 0; days.setSelection(0)
                 curWin = 0; windowSpinner.setSelection(0)
                 query = query.copy(fromMs = fromMs, toMs = toMs?.let { LogRange.endOfMinute(it) }, windowMs = null)
                 Log.i(tag, "log range applied: from=${fromMs != null} to=${toMs != null}")
@@ -294,7 +314,6 @@ class LogActivity : Activity() {
 
     private fun clearRangeAndReload() {
         clearRange()
-        if (files.isNotEmpty()) { curDay = 1; days.setSelection(1) } // back to the newest day
         reload()
     }
 
