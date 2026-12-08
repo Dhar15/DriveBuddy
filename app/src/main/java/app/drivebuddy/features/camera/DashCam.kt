@@ -1,0 +1,288 @@
+package app.drivebuddy.features.camera
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.util.Log
+import androidx.core.content.ContextCompat
+import java.io.File
+import java.util.concurrent.Executor
+
+/**
+ * Loop recording: 720p video with audio in 1-minute pieces in private storage; only the most
+ * recent [KEEP_PIECES] finished pieces are kept. The recorder switches files by itself, so there
+ * is no gap between pieces.
+ */
+class DashCam(private val context: Context) {
+
+    @Volatile var isRunning = false
+        private set
+    @Volatile private var busy = false
+
+    private val dir = File(context.filesDir, "dashcam")
+    private var thread: HandlerThread? = null
+    private var handler: Handler? = null
+    private var camera: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var recorder: MediaRecorder? = null
+    private var current: File? = null
+    private var next: File? = null
+    private val finished = ArrayDeque<File>()
+    private var pieceCount = 0
+    private var startedAt = 0L
+
+    @SuppressLint("MissingPermission")
+    fun start(onResult: (Boolean) -> Unit) {
+        if (busy) {
+            Log.w(TAG, "dashcam: already busy")
+            onResult(false)
+            return
+        }
+        val camOk = granted(Manifest.permission.CAMERA)
+        val micOk = granted(Manifest.permission.RECORD_AUDIO)
+        if (!camOk || !micOk) {
+            Log.w(TAG, "dashcam: permission missing, camera=$camOk microphone=$micOk")
+            onResult(false)
+            return
+        }
+        val manager = context.getSystemService(CameraManager::class.java)
+        val id = manager.cameraIdList.firstOrNull {
+            manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
+                    CameraCharacteristics.LENS_FACING_BACK
+        }
+        val sizes = id?.let {
+            manager.getCameraCharacteristics(it)
+                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputSizes(MediaRecorder::class.java)
+        }
+        if (id == null || sizes?.any { it.width == WIDTH && it.height == HEIGHT } != true) {
+            Log.w(TAG, "dashcam: no back camera or no ${WIDTH}x$HEIGHT recording size")
+            onResult(false)
+            return
+        }
+        busy = true
+        dir.mkdirs()
+        val stale = dir.listFiles().orEmpty()
+        stale.forEach { it.delete() }
+        if (stale.isNotEmpty()) Log.i(TAG, "dashcam: removed ${stale.size} leftover pieces")
+        finished.clear()
+        pieceCount = 0
+
+        val t = HandlerThread("dashcam").also { it.start() }
+        thread = t
+        val h = Handler(t.looper)
+        handler = h
+        val begun = SystemClock.elapsedRealtime()
+        try {
+            manager.openCamera(id, object : CameraDevice.StateCallback() {
+                override fun onOpened(cam: CameraDevice) {
+                    camera = cam
+                    Log.i(TAG, "dashcam: camera opened after ${SystemClock.elapsedRealtime() - begun} ms")
+                    openSession(cam, h, onResult)
+                }
+
+                override fun onDisconnected(cam: CameraDevice) {
+                    Log.w(TAG, "dashcam: camera disconnected (running=$isRunning)")
+                    cam.close()
+                    if (isRunning) h.post { shutDown(deletePieces = false, reason = "camera disconnected") }
+                    else abandon(onResult, "camera disconnected")
+                }
+
+                override fun onError(cam: CameraDevice, error: Int) {
+                    Log.w(TAG, "dashcam: camera error $error (running=$isRunning)")
+                    cam.close()
+                    if (isRunning) h.post { shutDown(deletePieces = false, reason = "camera error $error") }
+                    else abandon(onResult, "camera error $error")
+                }
+            }, h)
+        } catch (e: CameraAccessException) {
+            abandon(onResult, "access exception, reason ${e.reason}")
+        } catch (e: SecurityException) {
+            abandon(onResult, "security exception")
+        }
+    }
+
+    /** [onDone] gets true if the dash cam was on. Unsaved pieces are deleted. */
+    fun stop(onDone: (Boolean) -> Unit) {
+        val h = handler
+        if (!isRunning || h == null) {
+            onDone(false)
+            return
+        }
+        Log.i(TAG, "dashcam: stop requested")
+        h.post {
+            shutDown(deletePieces = true, reason = "stopped by request")
+            onDone(true)
+        }
+    }
+
+    fun release() {
+        if (isRunning) stop { }
+    }
+
+    private fun openSession(cam: CameraDevice, h: Handler, onResult: (Boolean) -> Unit) {
+        try {
+            val first = newPiece()
+            current = first
+            val rec = buildRecorder(first, h)
+            recorder = rec
+            val config = SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                listOf(OutputConfiguration(rec.surface)),
+                Executor { h.post(it) },
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(s: CameraCaptureSession) {
+                        session = s
+                        try {
+                            val request = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                                addTarget(rec.surface)
+                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                            }
+                            s.setRepeatingRequest(request.build(), null, h)
+                            rec.start()
+                            next = newPiece()
+                            rec.setNextOutputFile(next!!)
+                            startedAt = SystemClock.elapsedRealtime()
+                            isRunning = true
+                            Log.i(TAG, "dashcam: on, pieces of ${PIECE_MS / 1000} s, keeping ${KEEP_PIECES}")
+                            h.postDelayed(heartbeat, HEARTBEAT_MS)
+                            onResult(true)
+                        } catch (e: Exception) {
+                            abandon(onResult, "start failed: ${e.javaClass.simpleName}")
+                        }
+                    }
+
+                    override fun onConfigureFailed(s: CameraCaptureSession) {
+                        abandon(onResult, "session configuration failed")
+                    }
+                },
+            )
+            cam.createCaptureSession(config)
+        } catch (e: Exception) {
+            abandon(onResult, "setup failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun buildRecorder(first: File, h: Handler): MediaRecorder {
+        val rec = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context)
+        else @Suppress("DEPRECATION") MediaRecorder()
+        rec.setAudioSource(MediaRecorder.AudioSource.MIC)
+        rec.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+        rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+        rec.setOutputFile(first)
+        rec.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+        rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+        rec.setVideoSize(WIDTH, HEIGHT)
+        rec.setVideoFrameRate(30)
+        rec.setVideoEncodingBitRate(5_000_000)
+        rec.setAudioEncodingBitRate(96_000)
+        rec.setAudioSamplingRate(44_100)
+        rec.setOrientationHint(ORIENTATION_HINT)
+        rec.setMaxDuration(PIECE_MS)
+        rec.setOnInfoListener { _, what, _ ->
+            when (what) {
+                MediaRecorder.MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED -> h.post { rollOver() }
+                MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED ->
+                    h.post { shutDown(deletePieces = false, reason = "recorder hit its limit without switching files") }
+            }
+        }
+        rec.prepare()
+        return rec
+    }
+
+    /** The recorder has closed the finished piece and started [next]. */
+    private fun rollOver() {
+        val rec = recorder ?: return
+        val done = current ?: return
+        finished.addLast(done)
+        current = next
+        pieceCount++
+        try {
+            next = newPiece()
+            rec.setNextOutputFile(next!!)
+        } catch (e: Exception) {
+            Log.w(TAG, "dashcam: could not queue the next piece: ${e.javaClass.simpleName}")
+        }
+        var deleted = 0
+        while (finished.size > KEEP_PIECES) {
+            finished.removeFirst().delete()
+            deleted++
+        }
+        Log.i(TAG, "dashcam: piece $pieceCount done (${done.length() / 1024} KB), keeping ${finished.size}, deleted $deleted")
+    }
+
+    private val heartbeat = object : Runnable {
+        override fun run() {
+            if (!isRunning) return
+            val minutes = (SystemClock.elapsedRealtime() - startedAt) / 60_000
+            val mb = dir.listFiles().orEmpty().sumOf { it.length() } / (1024 * 1024)
+            Log.i(TAG, "dashcam: running $minutes min, ${finished.size} pieces kept, $mb MB on disk")
+            handler?.postDelayed(this, HEARTBEAT_MS)
+        }
+    }
+
+    private fun shutDown(deletePieces: Boolean, reason: String) {
+        if (!isRunning) return
+        isRunning = false
+        handler?.removeCallbacks(heartbeat)
+        runCatching { session?.stopRepeating() }
+        runCatching { recorder?.stop() }
+            .onFailure { Log.w(TAG, "dashcam: recorder.stop failed: ${it.message}") }
+        runCatching { session?.close() }
+        runCatching { camera?.close() }
+        runCatching { recorder?.reset() }
+        runCatching { recorder?.release() }
+        if (deletePieces) {
+            dir.listFiles().orEmpty().forEach { it.delete() }
+            finished.clear()
+        }
+        Log.i(TAG, "dashcam: off ($reason), ran $pieceCount full pieces, ${dir.listFiles().orEmpty().size} files left")
+        session = null; camera = null; recorder = null; current = null; next = null
+        thread?.quitSafely()
+        thread = null; handler = null
+        busy = false
+    }
+
+    private fun abandon(onResult: (Boolean) -> Unit, why: String) {
+        Log.w(TAG, "dashcam: could not start, $why")
+        runCatching { session?.close() }
+        runCatching { camera?.close() }
+        runCatching { recorder?.release() }
+        dir.listFiles().orEmpty().forEach { it.delete() }
+        session = null; camera = null; recorder = null; current = null; next = null
+        thread?.quitSafely()
+        thread = null; handler = null
+        busy = false
+        onResult(false)
+    }
+
+    private fun newPiece() = File(dir, "piece_%05d.mp4".format(nextIndex++))
+    private var nextIndex = 0
+
+    private fun granted(permission: String) =
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
+    private companion object {
+        const val TAG = "DriveBuddy"
+        const val WIDTH = 1280
+        const val HEIGHT = 720
+        const val ORIENTATION_HINT = 0
+        const val PIECE_MS = 60_000
+        const val KEEP_PIECES = 3
+        const val HEARTBEAT_MS = 60_000L
+    }
+}

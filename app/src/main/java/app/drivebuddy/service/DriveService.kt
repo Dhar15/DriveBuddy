@@ -65,6 +65,10 @@ import app.drivebuddy.features.recording.RecordingHandler
 import app.drivebuddy.features.recording.VoiceRecorder
 import app.drivebuddy.features.camera.PhotoHandler
 import app.drivebuddy.features.camera.PhotoCapture
+import app.drivebuddy.features.camera.VideoHandler
+import app.drivebuddy.features.camera.VideoRecorder
+import app.drivebuddy.features.camera.DashCam
+import app.drivebuddy.features.camera.DashCamHandler
 
 /**
  * Milestone 1 service: keeps the microphone foreground service alive for a drive and runs one
@@ -169,6 +173,11 @@ class DriveService : Service() {
 
     private val photoCapture by lazy { PhotoCapture(this) }
     private val photo by lazy { PhotoHandler(conversation, photoCapture) }
+
+    private val videoRecorder by lazy { VideoRecorder(this) }
+    private val video by lazy { VideoHandler(conversation, videoRecorder) }
+    private val dashCam by lazy { DashCam(this) }
+    private val dash by lazy { DashCamHandler(conversation, dashCam) }
 
     private val commute: CommuteHandler by lazy { CommuteHandler(conversation, ride, weather, news, learning, navigation, music) }
 
@@ -383,6 +392,14 @@ class DriveService : Service() {
             is Command.Empty -> reply("I didn't catch that.")
             is Command.Stop -> reply("Okay.")
             is Command.Photo -> photo.take()
+            is Command.Recording -> when {
+                command.on -> recording.start()
+                voiceRecorder.isRecording -> recording.stop()
+                videoRecorder.isRecording -> video.stop()
+                else -> recording.stop()
+            }
+            is Command.Dash -> if (command.on) dash.start() else dash.stop()
+            is Command.Video -> if (command.on) video.start() else video.stop()
             is Command.Echo -> handleChat(command.text)
             is Command.Media -> when {
                 actions.mediaControl(command.action) -> reply("Okay.")
@@ -408,7 +425,6 @@ class DriveService : Service() {
             is Command.Note -> reply(PhoneControls.note(this, command.text))
             is Command.Nearby -> nearby.handle(command.what)
             is Command.News -> news.handle(command.world)
-            is Command.Recording -> if (command.on) recording.start() else recording.stop()
             Command.Weather -> weather.handle()
             Command.Time -> { val now = LocalTime.now(); reply(TimeText.time(now.hour, now.minute)) }
             Command.Date -> {
@@ -746,6 +762,8 @@ class DriveService : Service() {
         destroyed = true
         nextStep = null
         voiceRecorder.release()
+        videoRecorder.release()
+        dashCam.release()
         wake.release()
         anchor.hide()
         assistantVolume.restore()
