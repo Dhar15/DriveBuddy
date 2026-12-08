@@ -60,6 +60,8 @@ sealed class Command {
 
     object StopNavigation : Command()
 
+    object Photo : Command()
+
     object Commute : Command()
 }
 
@@ -151,6 +153,7 @@ object CommandParser {
                 "(?:do i have|have i got|is there) (?:an |any |a )?alarms?(?: set)?|" +
                 "(?:check|show|list|tell me|what are) (?:me )?(?:my |the )?(?:next |upcoming )?alarms?)$"
     )
+    private val photoRule = Regex("^(?:take|click|snap|capture)(?: a| me a| the)? (?:photo|picture|pic)(?: now)?$")
 
     /** "what's my next alarm", "cancel the 7 am alarm", "turn off all alarms". Checked before alarm setting. */
     private fun parseAlarmCommand(core: String): Command? {
@@ -194,6 +197,7 @@ object CommandParser {
         if (weatherRule.matches(core)) return Command.Weather
         if (timeRule.matches(core)) return Command.Time
         if (dateRule.matches(core)) return Command.Date
+        if (photoRule.matches(core)) return Command.Photo
         newsRule.find(core)?.let { return Command.News(world = it.groupValues[1].isNotBlank()) }
 
         parseAlarmCommand(core)?.let { return it }

@@ -63,6 +63,8 @@ import java.time.format.TextStyle
 import java.util.Locale
 import app.drivebuddy.features.recording.RecordingHandler
 import app.drivebuddy.features.recording.VoiceRecorder
+import app.drivebuddy.features.camera.PhotoHandler
+import app.drivebuddy.features.camera.PhotoCapture
 
 /**
  * Milestone 1 service: keeps the microphone foreground service alive for a drive and runs one
@@ -164,6 +166,9 @@ class DriveService : Service() {
 
     private val voiceRecorder by lazy { VoiceRecorder(this) }
     private val recording by lazy { RecordingHandler(conversation, voiceRecorder) }
+
+    private val photoCapture by lazy { PhotoCapture(this) }
+    private val photo by lazy { PhotoHandler(conversation, photoCapture) }
 
     private val commute: CommuteHandler by lazy { CommuteHandler(conversation, ride, weather, news, learning, navigation, music) }
 
@@ -377,6 +382,7 @@ class DriveService : Service() {
         when (command) {
             is Command.Empty -> reply("I didn't catch that.")
             is Command.Stop -> reply("Okay.")
+            is Command.Photo -> photo.take()
             is Command.Echo -> handleChat(command.text)
             is Command.Media -> when {
                 actions.mediaControl(command.action) -> reply("Okay.")
