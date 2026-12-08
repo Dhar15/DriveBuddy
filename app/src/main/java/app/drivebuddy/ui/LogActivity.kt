@@ -227,7 +227,7 @@ class LogActivity : Activity() {
 
     private fun rangeField(label: String, onTap: () -> Unit) = TextView(this).apply {
         tag = label
-        text = "$label  –"
+        text = label
         textSize = 14f
         gravity = Gravity.CENTER_VERTICAL
         setPadding(10.dp(), 0, 8.dp(), 0)
