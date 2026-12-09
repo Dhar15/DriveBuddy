@@ -21,6 +21,18 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import java.io.File
 import java.util.concurrent.Executor
+import android.content.ContentValues
+import android.os.Environment
+import android.provider.MediaStore
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import kotlin.collections.remove
+import kotlin.div
+import kotlin.text.format
+import kotlin.text.insert
 
 /**
  * Loop recording: 720p video with audio in 1-minute pieces in private storage; only the most
@@ -30,6 +42,8 @@ import java.util.concurrent.Executor
 class DashCam(private val context: Context) {
 
     @Volatile var isRunning = false
+        private set
+    @Volatile var unsavedPieces = 0
         private set
     @Volatile private var busy = false
 
@@ -42,6 +56,11 @@ class DashCam(private val context: Context) {
     private var current: File? = null
     private var next: File? = null
     private val finished = ArrayDeque<File>()
+    private var savePending = false
+    private val saving: MutableSet<File> = ConcurrentHashMap.newKeySet()
+    private val saver = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dashcam-save").apply { isDaemon = true }
+    }
     private var pieceCount = 0
     private var startedAt = 0L
 
@@ -76,11 +95,13 @@ class DashCam(private val context: Context) {
         }
         busy = true
         dir.mkdirs()
-        val stale = dir.listFiles().orEmpty()
+        val stale = dir.listFiles().orEmpty().filter { it !in saving }
         stale.forEach { it.delete() }
         if (stale.isNotEmpty()) Log.i(TAG, "dashcam: removed ${stale.size} leftover pieces")
         finished.clear()
         pieceCount = 0
+        savePending = false
+        unsavedPieces = 0
 
         val t = HandlerThread("dashcam").also { it.start() }
         thread = t
@@ -130,8 +151,68 @@ class DashCam(private val context: Context) {
         }
     }
 
+    /** [onDone] gets how many finished pieces were queued, or null if the dash cam is off. */
+    fun save(onDone: (Int?) -> Unit) {
+        val h = handler
+        if (!isRunning || h == null) {
+            onDone(null)
+            return
+        }
+        h.post {
+            val queued = finished.toList()
+            finished.clear()
+            unsavedPieces = 0
+            savePending = true
+            Log.i(TAG, "dashcam: save requested, ${queued.size} finished pieces queued, the current piece follows")
+            queued.forEach { queueSave(it) }
+            onDone(queued.size)
+        }
+    }
+
     fun release() {
         if (isRunning) stop { }
+    }
+
+    private fun queueSave(file: File) {
+        saving.add(file)
+        saver.execute {
+            try {
+                saveToGallery(file)
+            } finally {
+                saving.remove(file)
+            }
+        }
+    }
+
+    private fun saveToGallery(file: File) {
+        if (!file.exists() || file.length() == 0L) {
+            Log.w(TAG, "dashcam: piece missing or empty, skipped")
+            return
+        }
+        val name = "DriveBuddy_dashcam_" +
+                SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(file.lastModified())) + ".mp4"
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, name)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/DriveBuddy")
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+        if (uri == null) {
+            Log.w(TAG, "dashcam: could not create the saved file")
+            return
+        }
+        try {
+            resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+                ?: error("no output stream")
+            resolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
+            Log.i(TAG, "dashcam: saved a piece, ${file.length() / 1024} KB")
+            file.delete()
+        } catch (e: Exception) {
+            Log.w(TAG, "dashcam: saving a piece failed: ${e.javaClass.simpleName}")
+            resolver.delete(uri, null, null)
+        }
     }
 
     private fun openSession(cam: CameraDevice, h: Handler, onResult: (Boolean) -> Unit) {
@@ -158,7 +239,7 @@ class DashCam(private val context: Context) {
                             rec.setNextOutputFile(next!!)
                             startedAt = SystemClock.elapsedRealtime()
                             isRunning = true
-                            Log.i(TAG, "dashcam: on, pieces of ${PIECE_MS / 1000} s, keeping ${KEEP_PIECES}")
+                            Log.i(TAG, "dashcam: on, pieces of ${PIECE_BYTES / 1_000_000} MB, keeping $KEEP_PIECES")
                             h.postDelayed(heartbeat, HEARTBEAT_MS)
                             onResult(true)
                         } catch (e: Exception) {
@@ -192,11 +273,12 @@ class DashCam(private val context: Context) {
         rec.setAudioEncodingBitRate(96_000)
         rec.setAudioSamplingRate(44_100)
         rec.setOrientationHint(ORIENTATION_HINT)
-        rec.setMaxDuration(PIECE_MS)
+        rec.setMaxFileSize(PIECE_BYTES)
         rec.setOnInfoListener { _, what, _ ->
             when (what) {
                 MediaRecorder.MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED -> h.post { rollOver() }
-                MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED ->
+                MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED,
+                MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED ->
                     h.post { shutDown(deletePieces = false, reason = "recorder hit its limit without switching files") }
             }
         }
@@ -208,7 +290,12 @@ class DashCam(private val context: Context) {
     private fun rollOver() {
         val rec = recorder ?: return
         val done = current ?: return
-        finished.addLast(done)
+        if (savePending) {
+            savePending = false
+            queueSave(done)
+        } else {
+            finished.addLast(done)
+        }
         current = next
         pieceCount++
         try {
@@ -222,6 +309,7 @@ class DashCam(private val context: Context) {
             finished.removeFirst().delete()
             deleted++
         }
+        unsavedPieces = finished.size
         Log.i(TAG, "dashcam: piece $pieceCount done (${done.length() / 1024} KB), keeping ${finished.size}, deleted $deleted")
     }
 
@@ -238,6 +326,7 @@ class DashCam(private val context: Context) {
     private fun shutDown(deletePieces: Boolean, reason: String) {
         if (!isRunning) return
         isRunning = false
+        unsavedPieces = finished.size
         handler?.removeCallbacks(heartbeat)
         runCatching { session?.stopRepeating() }
         runCatching { recorder?.stop() }
@@ -247,7 +336,11 @@ class DashCam(private val context: Context) {
         runCatching { recorder?.reset() }
         runCatching { recorder?.release() }
         if (deletePieces) {
-            dir.listFiles().orEmpty().forEach { it.delete() }
+            if (savePending) {
+                current?.let { if (it.length() > 0) queueSave(it) }
+                savePending = false
+            }
+            dir.listFiles().orEmpty().filter { it !in saving }.forEach { it.delete() }
             finished.clear()
         }
         Log.i(TAG, "dashcam: off ($reason), ran $pieceCount full pieces, ${dir.listFiles().orEmpty().size} files left")
@@ -281,7 +374,7 @@ class DashCam(private val context: Context) {
         const val WIDTH = 1280
         const val HEIGHT = 720
         const val ORIENTATION_HINT = 0
-        const val PIECE_MS = 60_000
+        const val PIECE_BYTES = 40_000_000L
         const val KEEP_PIECES = 3
         const val HEARTBEAT_MS = 60_000L
     }

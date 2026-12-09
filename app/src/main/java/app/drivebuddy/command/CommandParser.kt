@@ -61,7 +61,7 @@ sealed class Command {
     object StopNavigation : Command()
 
     object Photo : Command()
-    data class Video(val on: Boolean) : Command()
+    object DashSave : Command()
     data class Dash(val on: Boolean) : Command()
 
     object Commute : Command()
@@ -157,10 +157,9 @@ object CommandParser {
     )
     private val photoRule = Regex("^(?:take|click|snap|capture)(?: a| me a| the)? (?:photo|picture|pic)(?: now)?$")
 
-    private val startVideoRule = Regex("^(?:(?:start|begin) (?:a |the |my )?(?:recording (?:a |the )?video|video(?: recording)?)|record (?:a |the )?video)$")
-    private val stopVideoRule = Regex("^(?:stop|end|finish|save)(?: the| my)? (?:recording (?:of )?(?:the )?video|video(?: recording)?)$")
-    private val startDashRule = Regex("^(?:start|begin|turn on)(?: the| my)? (?:dash ?)?camp?$")
-    private val stopDashRule = Regex("^(?:stop|end|turn off)(?: the| my)? (?:dash ?)?camp?$")
+    private val startCamRule = Regex("^(?:(?:start|begin|turn on)(?: a| the| my)? (?:(?:dash ?)?camp?|video(?: recording)?|recording (?:a |the |my )?video)|record (?:a |the )?video)$")
+    private val stopCamRule = Regex("^(?:stop|end|finish|turn off)(?: the| my)? (?:(?:dash ?)?camp?|video(?: recording)?|recording (?:of )?(?:the )?video)$")
+    private val saveClipRule = Regex("^(?:save|keep)(?: that| this| the| my)? (?:clip|footage|video|video clip|dash ?cam(?: clip| footage)?)$")
 
     /** "what's my next alarm", "cancel the 7 am alarm", "turn off all alarms". Checked before alarm setting. */
     private fun parseAlarmCommand(core: String): Command? {
@@ -201,14 +200,13 @@ object CommandParser {
         if (startRideRule.matches(core)) return Command.StartRide
         if (startRecordingRule.matches(core)) return Command.Recording(on = true)
         if (stopRecordingRule.matches(core)) return Command.Recording(on = false)
-        if (startDashRule.matches(core)) return Command.Dash(on = true)
-        if (stopDashRule.matches(core)) return Command.Dash(on = false)
         if (weatherRule.matches(core)) return Command.Weather
         if (timeRule.matches(core)) return Command.Time
         if (dateRule.matches(core)) return Command.Date
         if (photoRule.matches(core)) return Command.Photo
-        if (startVideoRule.matches(core)) return Command.Video(on = true)
-        if (stopVideoRule.matches(core)) return Command.Video(on = false)
+        if (startCamRule.matches(core)) return Command.Dash(on = true)
+        if (stopCamRule.matches(core)) return Command.Dash(on = false)
+        if (saveClipRule.matches(core)) return Command.DashSave
         newsRule.find(core)?.let { return Command.News(world = it.groupValues[1].isNotBlank()) }
 
         parseAlarmCommand(core)?.let { return it }

@@ -65,8 +65,6 @@ import app.drivebuddy.features.recording.RecordingHandler
 import app.drivebuddy.features.recording.VoiceRecorder
 import app.drivebuddy.features.camera.PhotoHandler
 import app.drivebuddy.features.camera.PhotoCapture
-import app.drivebuddy.features.camera.VideoHandler
-import app.drivebuddy.features.camera.VideoRecorder
 import app.drivebuddy.features.camera.DashCam
 import app.drivebuddy.features.camera.DashCamHandler
 
@@ -174,8 +172,6 @@ class DriveService : Service() {
     private val photoCapture by lazy { PhotoCapture(this) }
     private val photo by lazy { PhotoHandler(conversation, photoCapture) }
 
-    private val videoRecorder by lazy { VideoRecorder(this) }
-    private val video by lazy { VideoHandler(conversation, videoRecorder) }
     private val dashCam by lazy { DashCam(this) }
     private val dash by lazy { DashCamHandler(conversation, dashCam) }
 
@@ -395,11 +391,11 @@ class DriveService : Service() {
             is Command.Recording -> when {
                 command.on -> recording.start()
                 voiceRecorder.isRecording -> recording.stop()
-                videoRecorder.isRecording -> video.stop()
+                dashCam.isRunning -> dash.stop()
                 else -> recording.stop()
             }
             is Command.Dash -> if (command.on) dash.start() else dash.stop()
-            is Command.Video -> if (command.on) video.start() else video.stop()
+            is Command.DashSave -> dash.save()
             is Command.Echo -> handleChat(command.text)
             is Command.Media -> when {
                 actions.mediaControl(command.action) -> reply("Okay.")
@@ -762,7 +758,6 @@ class DriveService : Service() {
         destroyed = true
         nextStep = null
         voiceRecorder.release()
-        videoRecorder.release()
         dashCam.release()
         wake.release()
         anchor.hide()
