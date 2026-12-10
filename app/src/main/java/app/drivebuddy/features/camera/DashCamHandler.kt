@@ -4,6 +4,7 @@ import android.os.Handler
 import android.os.Looper
 import app.drivebuddy.service.Conversation
 import android.util.Log
+import app.drivebuddy.command.YesNo
 
 class DashCamHandler(
     private val conversation: Conversation,
@@ -22,21 +23,54 @@ class DashCamHandler(
     }
 
     fun stop() {
-        val pieces = dashCam.unsavedPieces
-        if (dashCam.isRunning && pieces > 0) {
-            val spoken = if (pieces == 1) "a minute" else "$pieces minutes"
-            Log.i("DriveBuddy", "dashcam: asking before stopping, $pieces unsaved pieces")
-            conversation.askYesNo("There are about $spoken of unsaved footage. Stop and delete it?", quiet = false) {
-                stopNow()
-            }
+        if (!dashCam.isRunning) {
+            stopNow()   // keeps the "The dash cam isn't on." reply
             return
         }
-        stopNow()
+        val minutes = dashCam.unsavedPieces + 1   // finished pieces + the current one
+        val spoken = if (minutes == 1) "the last minute" else "the last $minutes minutes"
+        Log.i("DriveBuddy", "dashcam: asking save or delete before stopping, $minutes minutes on hand")
+        askSaveOrDelete("Save $spoken before stopping?", retry = true)
+    }
+
+    private fun askSaveOrDelete(prompt: String, retry: Boolean) {
+        conversation.ask(prompt) { answer ->
+            when (YesNo.parse(answer)) {
+                true -> stopAndSaveNow()
+                false -> stopNow()   // delete and stop
+                null -> if (retry) {
+                    Log.i("DriveBuddy", "dashcam: unclear answer, asking once more")
+                    askSaveOrDelete("Sorry, save the footage? Say yes or no.", retry = false)
+                } else {
+                    Log.i("DriveBuddy", "dashcam: still unclear, leaving it recording")
+                    conversation.reply("Okay, still recording.")
+                }
+            }
+        }
+    }
+
+    private fun stopAndSaveNow() {
+        dashCam.stopAndSave { queued ->
+            main.post {
+                conversation.reply(if (queued == null) "The dash cam isn't on." else "Saved. Dash cam off.")
+            }
+        }
     }
 
     private fun stopNow() {
         dashCam.stop { wasOn ->
-            main.post { conversation.reply(if (wasOn) "Dash cam off." else "The dash cam isn't on.") }
+            main.post { conversation.reply(if (wasOn) "Deleted. Dash cam off." else "The dash cam isn't on.") }
+        }
+    }
+
+    private fun stopAndSaveNow(minutes: Int) {
+        dashCam.stopAndSave { queued ->
+            main.post {
+                conversation.reply(
+                    if (queued == null) "The dash cam isn't on."
+                    else "Saved. Dash cam off."
+                )
+            }
         }
     }
 

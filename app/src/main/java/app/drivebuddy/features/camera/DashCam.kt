@@ -33,6 +33,10 @@ import kotlin.collections.remove
 import kotlin.div
 import kotlin.text.format
 import kotlin.text.insert
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaMuxer
+import java.nio.ByteBuffer
 
 /**
  * Loop recording: 720p video with audio in 1-minute pieces in private storage; only the most
@@ -56,6 +60,7 @@ class DashCam(private val context: Context) {
     private var current: File? = null
     private var next: File? = null
     private val finished = ArrayDeque<File>()
+    private val batch = mutableListOf<File>()
     private var savePending = false
     private val saving: MutableSet<File> = ConcurrentHashMap.newKeySet()
     private val saver = Executors.newSingleThreadExecutor { r ->
@@ -99,6 +104,7 @@ class DashCam(private val context: Context) {
         stale.forEach { it.delete() }
         if (stale.isNotEmpty()) Log.i(TAG, "dashcam: removed ${stale.size} leftover pieces")
         finished.clear()
+        batch.clear()
         pieceCount = 0
         savePending = false
         unsavedPieces = 0
@@ -151,6 +157,25 @@ class DashCam(private val context: Context) {
         }
     }
 
+    /** Saves every finished piece plus the current one, then stops. [onDone] gets the number of pieces queued, or null if the dash cam is off. */
+    fun stopAndSave(onDone: (Int?) -> Unit) {
+        val h = handler
+        if (!isRunning || h == null) {
+            onDone(null)
+            return
+        }
+        h.post {
+            val queued = finished.toList()
+            finished.clear()
+            unsavedPieces = 0
+            batch.addAll(queued)
+            savePending = true   // makes shutDown() queue the current piece after recorder.stop()
+            Log.i(TAG, "dashcam: stop and save, ${queued.size} finished pieces queued plus the current one")
+            shutDown(deletePieces = true, reason = "stopped and saved")
+            onDone(queued.size + 1)
+        }
+    }
+
     /** [onDone] gets how many finished pieces were queued, or null if the dash cam is off. */
     fun save(onDone: (Int?) -> Unit) {
         val h = handler
@@ -164,7 +189,7 @@ class DashCam(private val context: Context) {
             unsavedPieces = 0
             savePending = true
             Log.i(TAG, "dashcam: save requested, ${queued.size} finished pieces queued, the current piece follows")
-            queued.forEach { queueSave(it) }
+            batch.addAll(queued)
             onDone(queued.size)
         }
     }
@@ -181,6 +206,83 @@ class DashCam(private val context: Context) {
             } finally {
                 saving.remove(file)
             }
+        }
+    }
+
+    private fun queueSaveBatch(files: List<File>) {
+        if (files.isEmpty()) return
+        saving.addAll(files)
+        saver.execute {
+            val merged = File(context.cacheDir, "dashcam_merged_${System.currentTimeMillis()}.mp4")
+            try {
+                val began = SystemClock.elapsedRealtime()
+                if (merge(files, merged)) {
+                    Log.i(TAG, "dashcam: merged ${files.size} pieces in ${SystemClock.elapsedRealtime() - began} ms")
+                    merged.setLastModified(files.last().lastModified())
+                    saveToGallery(merged)
+                    files.forEach { it.delete() }
+                } else {
+                    Log.w(TAG, "dashcam: merge failed, saving pieces separately")
+                    files.forEach { saveToGallery(it) }
+                }
+            } finally {
+                merged.delete()
+                saving.removeAll(files.toSet())
+            }
+        }
+    }
+
+    private fun merge(files: List<File>, out: File): Boolean {
+        if (files.size == 1) return runCatching { files[0].copyTo(out, true); true }.getOrDefault(false)
+        var muxer: MediaMuxer? = null
+        var started = false
+        try {
+            muxer = MediaMuxer(out.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer.setOrientationHint(ORIENTATION_HINT)
+            val buffer = ByteBuffer.allocate(2 * 1024 * 1024)
+            val info = MediaCodec.BufferInfo()
+            val trackFor = HashMap<String, Int>()   // "video"/"audio" -> muxer track
+            var offsetUs = 0L
+
+            files.forEachIndexed { index, file ->
+                val ex = MediaExtractor()
+                try {
+                    ex.setDataSource(file.path)
+                    val map = HashMap<Int, Int>()    // extractor track -> muxer track
+                    for (i in 0 until ex.trackCount) {
+                        val fmt = ex.getTrackFormat(i)
+                        val kind = fmt.getString(android.media.MediaFormat.KEY_MIME)?.substringBefore('/') ?: continue
+                        if (kind != "video" && kind != "audio") continue
+                        if (index == 0) trackFor[kind] = muxer.addTrack(fmt)
+                        trackFor[kind]?.let { map[i] = it; ex.selectTrack(i) }
+                    }
+                    if (index == 0) { muxer.start(); started = true }
+                    var lastUs = 0L
+                    while (true) {
+                        val track = ex.sampleTrackIndex
+                        if (track < 0) break
+                        info.offset = 0
+                        info.size = ex.readSampleData(buffer, 0)
+                        if (info.size < 0) break
+                        info.presentationTimeUs = ex.sampleTime + offsetUs
+                        info.flags = if (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0)
+                            MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                        muxer.writeSampleData(map.getValue(track), buffer, info)
+                        lastUs = maxOf(lastUs, ex.sampleTime)
+                        ex.advance()
+                    }
+                    offsetUs += lastUs + 33_000   // next piece starts one frame after this one ends
+                } finally {
+                    ex.release()
+                }
+            }
+            return true
+        } catch (e: Exception) {
+            Log.w(TAG, "dashcam: merge error ${e.javaClass.simpleName}: ${e.message}")
+            return false
+        } finally {
+            runCatching { if (started) muxer?.stop() }
+            runCatching { muxer?.release() }
         }
     }
 
@@ -292,7 +394,9 @@ class DashCam(private val context: Context) {
         val done = current ?: return
         if (savePending) {
             savePending = false
-            queueSave(done)
+            batch.add(done)
+            queueSaveBatch(batch.toList())
+            batch.clear()
         } else {
             finished.addLast(done)
         }
@@ -337,7 +441,9 @@ class DashCam(private val context: Context) {
         runCatching { recorder?.release() }
         if (deletePieces) {
             if (savePending) {
-                current?.let { if (it.length() > 0) queueSave(it) }
+                current?.let { if (it.length() > 0) batch.add(it) }
+                queueSaveBatch(batch.toList())
+                batch.clear()
                 savePending = false
             }
             dir.listFiles().orEmpty().filter { it !in saving }.forEach { it.delete() }
@@ -375,7 +481,7 @@ class DashCam(private val context: Context) {
         const val HEIGHT = 720
         const val ORIENTATION_HINT = 0
         const val PIECE_BYTES = 40_000_000L
-        const val KEEP_PIECES = 3
+        const val KEEP_PIECES = 29
         const val HEARTBEAT_MS = 60_000L
     }
 }

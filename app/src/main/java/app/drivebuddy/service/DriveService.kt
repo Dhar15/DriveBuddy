@@ -262,6 +262,18 @@ class DriveService : Service() {
         foregroundStarted = true
     }
 
+    private fun upgradeForegroundForCamera() {
+        if (!foregroundStarted) return
+        val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification(), type)
+            Log.i(TAG, "foreground: widened to microphone|camera (type=$type)")
+        } catch (e: Exception) {
+            Log.w(TAG, "foreground: camera type refused: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
     fun beginInteraction() {
         if (busy) {
             if (speaking) {
@@ -394,7 +406,10 @@ class DriveService : Service() {
                 dashCam.isRunning -> dash.stop()
                 else -> recording.stop()
             }
-            is Command.Dash -> if (command.on) dash.start() else dash.stop()
+            is Command.Dash -> if (command.on) {
+                upgradeForegroundForCamera()
+                dash.start()
+            } else dash.stop()
             is Command.DashSave -> dash.save()
             is Command.Echo -> handleChat(command.text)
             is Command.Media -> when {
