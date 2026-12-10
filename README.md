@@ -73,6 +73,12 @@ Phrases below are examples; the parser accepts natural variations.
 | **News** | "What's the news today?", "World news" | Latest headlines from public RSS feeds (The Hindu for India, BBC for world), five at a time as swipeable full-screen cards that follow the voice. Say a number or tap to open the story in the browser, "more" for the next five. Stories already read out are skipped for 24 hours, so asking again brings fresh ones |
 | **Stop navigation** | "Stop navigation", "exit navigation" | Presses Maps' own "Exit navigation" notification action (needs notification access) |
 | **Commute** | "Let's commute" | A chained briefing: welcome, weather, top five headlines, word of the day, GK of the day, drive time to home or work, then music. Say "cancel" or tap Talk to abort |
+| **Quick Ride** | "Start my ride" | Presses Start on Quick Ride's own notification through the notification listener. Ending a ride stays manual (the app offers no button to press) |
+| **Voice recording** | "Start recording", "stop recording" | 16 kHz mono WAV saved to Recordings/DriveBuddy, kept until you delete it. The wake word keeps working while it records |
+| **Photo** | "Take a photo", "click a picture" | Opens the back camera in the background, lets focus and exposure settle for about a second, saves a full-resolution JPEG to Pictures/DriveBuddy. No camera app opens. Works on a locked phone |
+| **Dash cam** | "Start video", "start cam", "start dash cam" | Rolling 720p video with audio. Only the last 30 minutes are kept, in private storage |
+| | "Save that clip" | Copies the last 30 minutes, plus the minute in progress, to Movies/DriveBuddy |
+| | "Stop video", "stop cam", "stop recording" | Stops it. If there is unsaved footage it asks first, because stopping deletes it |
 | **Word and GK of the day** | Part of the commute | One word with meaning and example, and one general-knowledge fact, shown as cards. Prefetched and cached so they are ready instantly |
 | **Follow-up questions** | Any "which one?" or "shall I send it?" | The assistant listens again without needing the wake word |
 | **Chat with Oreo** | "Tell me a joke", "How's it going?", or anything not covered above | Anything the rules don't recognise becomes a short spoken conversation with a free LLM (Groq). It keeps listening without the wake word; end it with "thanks" or "that's all", or stay quiet. A real command said mid-chat still runs normally |
@@ -143,6 +149,10 @@ external APIs, and integrations.
 | `ui/OrbView`, `ui/SettingsIconView` | The floating amber-to-violet orb and header icon                                                                                                                                                                                    |
 | `features/commute/*` | `CommuteHandler` (the step chain), `CommuteDestination` (home or work, whichever is farther), `CommuteMusic` |
 | `features/learning/*` | Word and GK of the day: clients, `DailyGk`, `LearningText`, `LearningCache`, `LearningHandler` (prefetch and daily cache) |
+| `features/ride/*` | `RideHandler` (starts a Quick Ride through its notification, with one retry if the listener is not yet connected), `RideText` |
+| `features/recording/*` | `VoiceRecorder` (AudioRecord to a WAV file in MediaStore, with silence diagnostics), `WavHeader`, `RecordingHandler` |
+| `features/camera/*` | `PhotoCapture`, `PhotoHandler`, `DashCam` (rolling pieces, save, prune), `DashCamHandler`, `CameraProbe` (a temporary check, due for removal) |
+| `ui/LogActivity`, `common/LogRange` | In-app log viewer with a day picker and From/To times, and the pure validation behind it |
 | `audio/AssistantVolume` | Decides how far to raise a too-low volume |
 
 ### Project layout
@@ -155,10 +165,10 @@ app.drivebuddy
 │                      system-bound entry points (kept at the root: Android stores them by name)
 ├─ service/            DriveService (interaction state machine, routing), Conversation (what handlers may ask of it), OverlayAnchor
 ├─ ui/                 MainActivity, SetupActivity, SettingsActivity, PlacesActivity, JourneyActivity,
-│                      OrbView, WeatherIconView, DriveState (DriveBus), ReadAlong
+│                      OrbView, WeatherIconView, DriveState (DriveBus), ReadAlong, LogActivity
 ├─ audio/              WakeWord, SpeechCapture, Speaker, AckVoice, Cue, AssistantVolume
 ├─ command/            CommandParser (Command, AlarmTarget), YesNo
-├─ common/             LatencyTracker, LatencyLog, LocationHelper, LogText
+├─ common/             LatencyTracker, LatencyLog, LocationHelper, LogText, LogRange
 └─ features/
    ├─ music/           MusicHandler, spotify/* (auth, API, token vault, Pkce), PlayIntent, SongQuery, TrackPicker, MediaListener
    ├─ navigation/      NavigationHandler, SavedPlaces, Journeys, EtaClient, EtaQuota, EtaText, NavExit, PlaceSuggestClient, SuggestQuota
@@ -170,7 +180,10 @@ app.drivebuddy
    ├─ clock/           AlarmHandler, AlarmTime, ReminderTime, TimeText, AlarmText, AlarmControls
    ├─ phone/           PhoneActions, PhoneControls, AppMatcher
    ├─ commute/         CommuteHandler, CommuteDestination, CommuteMusic
-   └─ learning/        LearningHandler, WordOfDayClient, GkClient, DailyGk, LearningText, LearningCache
+   ├─ learning/        LearningHandler, WordOfDayClient, GkClient, DailyGk, LearningText, LearningCache
+   ├─ ride/            RideHandler, RideText
+   ├─ recording/       VoiceRecorder, WavHeader, RecordingHandler
+   └─ camera/          PhotoCapture, PhotoHandler, DashCam, DashCamHandler, CameraProbe
 ```
 
 The unit tests mirror this layout. Each voice feature has a small handler class next to its logic (`NewsHandler`, `NearbyHandler`, `MusicHandler`, and so on). A handler never touches the service directly: it receives a `Conversation` and uses only that, so `DriveService` stays a router plus the plumbing for listening, speaking and follow-up questions.
@@ -272,6 +285,14 @@ Open-Meteo returns current, hourly and daily data in one call. The card shows th
 ### Commute
 `CommuteHandler` is a list of steps run one after another through the `nextStep` hook in `finishInteraction`, so the interaction stays open between steps. Steps: welcome, weather, news (top five, spoken without the pick-a-number prompt), word of the day, GK of the day, drive time (home or work, whichever is farther; asks "Where are you headed?" if neither is saved), music. If location is off it offers to open the settings, waits up to 90 seconds for it to come on, then continues with the weather. Location is warmed up and the learning cards are prefetched when the commute starts, so the first spoken step is not slow. "Cancel", "stop" or a tap on Talk aborts the chain.
 
+### Recording, photos and the dash cam
+Everything is saved with MediaStore into DriveBuddy's own folders, so no storage permission is needed.
+
+- **Voice recording:** `VoiceRecorder` reads the microphone with `AudioRecord` and writes 16 kHz mono 16-bit WAV to Recordings/DriveBuddy (Music/DriveBuddy on older Android), refreshing the header every few seconds so a crash leaves a playable file. It stops itself after three hours. The wake word and the recorder share the microphone with no gap; while the speech recogniser is listening to a command, Android gives it the microphone alone, so the recording has a short silent gap exactly where the command was spoken. The log says so (`the microphone has returned silence`).
+- **Photo:** `PhotoCapture` opens the back camera with Camera2 (no preview), runs 15 frames of a small stream so autofocus and exposure settle, then takes one JPEG at the largest size up to 12 megapixels and writes it to Pictures/DriveBuddy. About 1.5 seconds end to end. Camera access from the service works on a locked phone because DriveBuddy is the assistant and shows an overlay.
+- **Dash cam:** `DashCam` records 720p at 30 fps (H.264 video, AAC audio, about 36 MB a minute) in pieces of about 40 MB, which is roughly a minute. The recorder switches files by itself, so there is no gap between pieces. (The switch is triggered by size, because this phone ignores a duration limit.) Pieces live in private storage and only the newest 30 finished ones are kept, so disk use levels off at about 1.1 GB. "Save that clip" moves every finished piece, and the one in progress once it completes, to Movies/DriveBuddy as separate files; saved pieces leave the rolling list so they are not deleted or saved twice. "Stop" deletes whatever is unsaved, so it asks first when there is something to lose.
+- **One feature, not two:** "start video", "start cam" and "start dash cam" are the same command. A separate single-clip recorder was built first to prove the camera and microphone work in the background, then removed once the rolling recorder covered it.
+
 ### Word and GK of the day
 Both come from the sources of the owner's Sprint app: a Google Apps Script endpoint for the word (one word a day) and a Supabase table for GK facts (read with the anon key). They are prefetched with a longer timeout and one retry, then cached for the day (`LearningCache`), so asking again is instant and works offline. `DailyGk` picks the fact for the day.
 
@@ -311,6 +332,7 @@ There is no DriveBuddy server, no analytics SDK and no account.
 - **Confirmation before sending** any text message.
 - **Least privilege:** each permission exists for a named feature (see [Permissions](#permissions)); permissions are requested on first run and can be re-toggled from Settings.
 - **Locked-phone policy:** calls, texts and app launching deliberately keep working on a locked phone, because that is exactly when you are driving.
+- **Recordings, photos and clips never leave the phone.** DriveBuddy has no upload path and no account. Unsaved dash cam pieces are deleted on stop. The system's camera and microphone indicators stay visible while the camera or microphone is in use. Rules about recording audio and video of other people vary by place; using these features is the owner's responsibility.
 
 ---
 
@@ -433,7 +455,7 @@ Anything involving the microphone, Maps, Spotify, location or the lock screen is
 
 | Permission | Used for |
 |---|---|
-| Microphone (+ foreground service, microphone type) | Wake word and speech recognition |
+| Microphone (+ foreground service, microphone type) | Wake word, speech recognition and voice or video recording |
 | Notifications | The persistent drive-session notification |
 | Contacts | Matching names for calls and texts |
 | Phone calls | Placing calls |
@@ -445,6 +467,7 @@ Anything involving the microphone, Maps, Spotify, location or the lock screen is
 | Do Not Disturb access | Toggling DND |
 | Set alarm | Timers and alarms through the Clock app |
 | Internet | Spotify, Places, Routes, Open-Meteo, chat (Groq), word and GK of the day |
+| Camera | Photos and the dash cam |
 | Kill background processes | Closing apps when a session ends |
 
 ---
@@ -467,6 +490,11 @@ Anything involving the microphone, Maps, Spotify, location or the lock screen is
 - Saved places without an exact location are sent to Maps as text and can open a result list instead of starting navigation; re-save them from the autocomplete list.
 - Albums and playlists by name for "play from my album" are not supported yet.
 - The commute uses the top five stories not heard in the last 24 hours, so it may read fewer than five.
+- **ColorOS can kill DriveBuddy while the dash cam runs.** On the test phone the vendor's own app killer (`o-kill`) ended the app about four to six minutes into a locked-phone recording, twice, ten minutes apart. The assistant role restarts DriveBuddy about 15 seconds later, but the dash cam does not resume and the unsaved rolling footage is lost. Setting battery to unrestricted and allowing auto-launch is recommended. The same kill also affects the wake word.
+- Voice recordings have a silent gap while a spoken command is being recognised.
+- The dash cam uses the back camera only, at a fixed landscape orientation (phone mounted horizontally), and cannot run at the same time as a photo or another camera user.
+- Quick Ride can be started by voice but not ended (it offers no button to press). Hopr cannot be automated.
+- A voice-activated phone recorder was ruled out: the OnePlus Recorder's start action is locked behind an OnePlus-only permission and it has no stop action.
 - English only.
 
 ---
@@ -485,6 +513,9 @@ Next, roughly in order:
 8. **Wake-word tuning:** a test harness to replay logged false triggers and tighten the rule, plus a deafness check so real wake-ups are not lost. On hold.
 9. **Standalone daily cards:** "word of the day" and "GK of the day" as their own voice commands outside the commute.
 10. **Housekeeping:** remove leftover probe code and unused alarm code; tag v1.0.
+11. **Dash cam stability:** declare the camera foreground-service type (carefully, since it can block a background start), resume automatically after the system restarts the app, and say out loud when it stops unexpectedly.
+12. **Dash cam in the commute:** start the dash cam as one more commute step, and stop it with the confirmation when the commute ends.
+13. **One file per save:** join the saved pieces into a single clip with `MediaMuxer` (no re-encoding).
 
 ---
 
