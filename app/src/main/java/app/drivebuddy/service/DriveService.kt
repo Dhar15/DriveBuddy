@@ -67,6 +67,7 @@ import app.drivebuddy.features.camera.PhotoHandler
 import app.drivebuddy.features.camera.PhotoCapture
 import app.drivebuddy.features.camera.DashCam
 import app.drivebuddy.features.camera.DashCamHandler
+import app.drivebuddy.common.QuietMode
 
 /**
  * Milestone 1 service: keeps the microphone foreground service alive for a drive and runs one
@@ -216,8 +217,14 @@ class DriveService : Service() {
             // Called from the detector's thread: hop to the main thread, then act like a Talk tap.
             main.post {
                 if (!busy && !destroyed) {
-                    Log.i(TAG, "triggered by wake word")
-                    beginInteraction()
+                    val quiet = QuietMode.reason(this)
+                    if (quiet == null) {
+                        Log.i(TAG, "triggered by wake word")
+                        beginInteraction()
+                    } else {
+                        Log.i(TAG, "wake word ignored: $quiet")
+                        wake.start() // the detector stops after every detection, so start it again
+                    }
                 }
             }
         }
